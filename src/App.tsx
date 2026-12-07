@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ConfigDrawer } from './components/ConfigDrawer';
-import { ConfigPanel, type AddFoodsResult } from './components/ConfigPanel';
+import { ConfigPanel, type PanelFeedback } from './components/ConfigPanel';
 import { GroupSwitcher } from './components/GroupSwitcher';
 import { GroupTabs } from './components/GroupTabs';
 import { Wheel } from './components/Wheel';
@@ -11,6 +11,7 @@ import { playStop, playTick, setSoundEnabled, unlockAudio, vibrate } from './fx/
 import { useAppState } from './hooks/useAppState';
 import { useIsMobile } from './hooks/useIsMobile';
 import { useWheelSpin } from './hooks/useWheelSpin';
+import { countContents, parseTransfer, serializeState } from './storage/transfer';
 
 interface SpinResult {
   index: number;
@@ -109,7 +110,7 @@ export default function App() {
     return null;
   };
 
-  const addFoods = (raw: string): AddFoodsResult => {
+  const addFoods = (raw: string): PanelFeedback => {
     const plan = planBatchAdd(activeGroup, raw);
     if (plan.error) return { kind: 'error', message: plan.error };
     dispatch({ type: 'food/addMany', groupId: activeGroup.id, names: plan.accepted });
@@ -131,6 +132,24 @@ export default function App() {
 
   const removeFood = (foodId: string) =>
     dispatch({ type: 'food/remove', groupId: activeGroup.id, foodId });
+
+  const exportData = (): string => serializeState(state);
+
+  const importData = (raw: string): PanelFeedback | null => {
+    const parsed = parseTransfer(raw);
+    if (!parsed.ok) return { kind: 'error', message: parsed.message };
+
+    // 覆盖前把两边规模都报出来，避免误操作清掉本机配置
+    const current = countContents(state);
+    const incoming = countContents(parsed.state);
+    const confirmed = window.confirm(
+      `导入将用 ${incoming.groups} 个分组、${incoming.foods} 项食物覆盖当前的 ${current.groups} 个分组、${current.foods} 项食物，确定？`,
+    );
+    if (!confirmed) return null;
+
+    dispatch({ type: 'state/replace', state: parsed.state });
+    return { kind: 'ok', message: `已导入 ${incoming.groups} 个分组、${incoming.foods} 项食物` };
+  };
 
   const canSpin = !spinning && activeGroup.foods.length > 0;
 
@@ -167,6 +186,8 @@ export default function App() {
       onAddFoods={addFoods}
       onRenameFood={renameFood}
       onRemoveFood={removeFood}
+      onExportData={exportData}
+      onImportData={importData}
     />
   );
 
@@ -239,7 +260,9 @@ export default function App() {
 
         {isMobile ? null : configPanel}
 
-        <footer className="app__footer">配置只保存在当前浏览器，换设备不会同步</footer>
+        <footer className="app__footer">
+          配置只保存在当前浏览器，换设备可用「复制本机数据」迁移
+        </footer>
       </div>
 
       {isMobile ? (

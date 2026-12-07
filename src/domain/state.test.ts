@@ -21,6 +21,17 @@ describe('state reducer', () => {
     expect(getActiveGroup(next).foods).toHaveLength(0);
   });
 
+  it('数据迁移导入整份替换当前配置', () => {
+    const current = singleGroupState();
+    const incoming: AppState = {
+      version: SCHEMA_VERSION,
+      groups: [{ id: 'g9', name: '夜宵', foods: [{ id: 'f9', name: '烤串' }] }],
+      activeGroupId: 'g9',
+      settings: { sound: false },
+    };
+    expect(reducer(current, { type: 'state/replace', state: incoming })).toBe(incoming);
+  });
+
   it('分组重名 / 空名被拒绝', () => {
     const state = createDefaultState();
     expect(validateGroupName(state.groups, state.groups[0]!.name)).toBe('已有同名分组');

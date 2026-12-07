@@ -10,8 +10,8 @@ import {
 import { InlineEdit } from './InlineEdit';
 import { GroupTabs } from './GroupTabs';
 
-/** 批量新增的反馈：ok 绿色、error 红色，文案已包含跳过原因 */
-export interface AddFoodsResult {
+/** 面板内的操作反馈：ok 绿色、error 红色，文案已包含具体原因 */
+export interface PanelFeedback {
   kind: 'ok' | 'error';
   message: string;
 }
@@ -26,9 +26,13 @@ interface ConfigPanelProps {
   onAddGroup(): void;
   onRemoveGroup(): void;
   onRenameGroup(name: string): string | null;
-  onAddFoods(raw: string): AddFoodsResult;
+  onAddFoods(raw: string): PanelFeedback;
   onRenameFood(foodId: string, name: string): string | null;
   onRemoveFood(foodId: string): void;
+  /** 生成可复制的迁移码 */
+  onExportData(): string;
+  /** 导入迁移码，返回 null 表示用户在确认框里取消了，不需要提示 */
+  onImportData(raw: string): PanelFeedback | null;
 }
 
 export function ConfigPanel({
@@ -44,13 +48,18 @@ export function ConfigPanel({
   onAddFoods,
   onRenameFood,
   onRemoveFood,
+  onExportData,
+  onImportData,
 }: ConfigPanelProps) {
   const [groupDraft, setGroupDraft] = useState(group.name);
   const [groupError, setGroupError] = useState<string | null>(null);
   const [foodDraft, setFoodDraft] = useState('');
-  const [feedback, setFeedback] = useState<AddFoodsResult | null>(null);
+  const [feedback, setFeedback] = useState<PanelFeedback | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [transferDraft, setTransferDraft] = useState('');
+  const [transferFeedback, setTransferFeedback] = useState<PanelFeedback | null>(null);
   const foodInputRef = useRef<HTMLInputElement>(null);
+  const transferRef = useRef<HTMLTextAreaElement>(null);
 
   // 输入里已经能识别出多个名字时给个预览，让批量能力自己被发现
   const pendingCount = splitFoodInput(foodDraft).length;
@@ -81,6 +90,31 @@ export function ConfigPanel({
     if (result.kind !== 'ok') return;
     setFoodDraft('');
     foodInputRef.current?.focus();
+  };
+
+  /** 优先写剪贴板；被拒（非安全上下文 / 未授权）时退回「填进文本框让你手动复制」 */
+  const copyData = async () => {
+    const code = onExportData();
+    try {
+      if (!navigator.clipboard) throw new Error('clipboard unavailable');
+      await navigator.clipboard.writeText(code);
+      setTransferFeedback({ kind: 'ok', message: '已复制，到另一台设备粘贴导入即可' });
+    } catch {
+      setTransferDraft(code);
+      setTransferFeedback({
+        kind: 'error',
+        message: '无法写入剪贴板，内容已填在下方，请手动全选复制',
+      });
+      // 等 React 把内容写进 textarea 后全选，省得用户自己拖
+      requestAnimationFrame(() => transferRef.current?.select());
+    }
+  };
+
+  const submitTransfer = () => {
+    const result = onImportData(transferDraft);
+    if (!result) return;
+    setTransferFeedback(result);
+    if (result.kind === 'ok') setTransferDraft('');
   };
 
   return (
@@ -222,6 +256,49 @@ export function ConfigPanel({
           : '配置只保存在当前浏览器'}
         {storageError ? '（当前浏览器无法保存，刷新后会丢失）' : ''}
       </p>
+
+      <div className="config__section config__section--end">
+        <span className="config__label">数据迁移</span>
+        <p className="config__note">
+          换浏览器或手机时，复制本机数据到另一端粘贴导入，即可带走全部分组
+        </p>
+        <div className="config__actions">
+          <button type="button" className="btn" onClick={copyData}>
+            复制本机数据
+          </button>
+        </div>
+        <textarea
+          ref={transferRef}
+          className="input config__transfer"
+          value={transferDraft}
+          rows={3}
+          spellCheck={false}
+          placeholder="把另一端复制的内容粘贴到这里"
+          aria-label="迁移码"
+          onChange={(event) => {
+            setTransferDraft(event.target.value);
+            if (transferFeedback) setTransferFeedback(null);
+          }}
+        />
+        <div className="config__actions">
+          <button
+            type="button"
+            className="btn btn--primary"
+            onClick={submitTransfer}
+            disabled={!transferDraft.trim()}
+          >
+            导入并覆盖
+          </button>
+        </div>
+        {transferFeedback ? (
+          <p
+            className={transferFeedback.kind === 'ok' ? 'config__ok' : 'config__error'}
+            role="status"
+          >
+            {transferFeedback.message}
+          </p>
+        ) : null}
+      </div>
     </section>
   );
 }

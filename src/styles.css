@@ -19,6 +19,9 @@ html,
 body {
   /* 旋转中的转盘外接盒会超出内容宽，禁止它产生横向滚动 */
   overflow-x: hidden;
+  /* 锁定移动端缩放：iOS Safari 10+ 会忽略 viewport 的 user-scalable=no，
+     再用 pan-x pan-y 关掉双指缩放和双击放大，纵向滚动不受影响 */
+  touch-action: pan-x pan-y;
 }
 
 body {
@@ -458,6 +461,25 @@ input:focus-visible {
   font-size: 13px;
 }
 
+/* 数据迁移放在配置区末尾：与上方内容用一条分隔线隔开 */
+.config__section--end {
+  padding-top: 12px;
+  padding-bottom: 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 0;
+}
+
+/* 迁移码是一大串单行文本，允许纵向拉伸但不撑破面板 */
+.config__transfer {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 64px;
+  resize: vertical;
+  font-family: inherit;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
 .config__actions {
   display: flex;
   gap: 8px;
@@ -501,7 +523,8 @@ input:focus-visible {
   border: 1px solid var(--line);
   border-radius: 12px;
   background: #fffdf9;
-  font-size: 15px;
+  /* 必须 >= 16px：iOS 聚焦字号更小的输入框时会自动放大整页 */
+  font-size: 16px;
 }
 
 .input::placeholder {
@@ -603,7 +626,8 @@ input:focus-visible {
   border: 1px solid var(--brand);
   border-radius: 10px;
   background: #ffffff;
-  font-size: 14px;
+  /* 同上：小于 16px 会让 iOS 聚焦时自动放大 */
+  font-size: 16px;
 }
 
 .inline-edit__error {

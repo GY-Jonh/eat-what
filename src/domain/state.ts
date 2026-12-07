@@ -18,7 +18,9 @@ export type Action =
   | { type: 'food/addMany'; groupId: string; names: string[] }
   | { type: 'food/rename'; groupId: string; foodId: string; name: string }
   | { type: 'food/remove'; groupId: string; foodId: string }
-  | { type: 'settings/sound'; on: boolean };
+  | { type: 'settings/sound'; on: boolean }
+  // 数据迁移导入：整份替换，调用方必须先用 sanitize 校验过
+  | { type: 'state/replace'; state: AppState };
 
 /** 按字符（码点）计数，避免 emoji 被截断成半个 */
 const charLength = (text: string): number => [...text].length;
@@ -53,6 +55,10 @@ export function getActiveGroup(state: AppState): Group {
 
 export function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
+    case 'state/replace': {
+      return action.state;
+    }
+
     case 'group/add': {
       if (state.groups.length >= MAX_GROUPS) return state;
       const used = new Set(state.groups.map((g) => g.name));

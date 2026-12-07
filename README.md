@@ -8,6 +8,8 @@
 - 批量录入：输入框里直接写「肠粉，鸡蛋，牛奶」（中英文逗号、顿号、分号都行），一次生成多个选项
 - 手机端配置收在右侧抽屉，桌面端仍为页内配置区
 - 配置持久化：分组、每组的食物、当前分组、音效开关都存在浏览器 localStorage
+- 数据迁移：配置面板底部「复制本机数据」把整份配置复制成一段迁移码（`EATWHAT1:` 前缀 + JSON），
+  另一台设备粘贴后「导入并覆盖」即可带走全部分组；导入前会报出两边的分组/食物数量让你确认
 - 转盘：SVG 扇区 + rAF 驱动的合成层旋转，先抽索引再反算角度，结果与指针永远一致
 - 反馈：Web Audio 合成 tick 音（无音频文件）+ `navigator.vibrate`（不支持的平台静默降级）
 - 零后端、零运行时依赖（除 React），产物可直接丢任意静态托管
@@ -69,7 +71,8 @@ npm run deploy -- --name eat-what --no-open   # 指定项目名 / 不自动打�
 
 ## 数据说明（重要）
 
-配置只保存在当前浏览器的 localStorage，不会上传、不会跨设备同步：
+配置只保存在当前浏览器的 localStorage，不会上传、不会自动同步。换设备请用配置面板底部的「数据迁移」：
+复制本机数据 → 在另一端粘贴 → 导入并覆盖（确认框会报出两边规模）。
 
 - 微信/浏览器「清理缓存」、卸载重装、iOS Safari 连续 7 天未访问该站点（ITP）都会导致配置丢失
 - 隐私模式下写入会失败，页面会提示「当前浏览器无法保存」，本次会话仍可正常使用
@@ -81,7 +84,7 @@ npm run deploy -- --name eat-what --no-open   # 指定项目名 / 不自动打�
 src/
   domain/      types/defaults/state（状态机）/wheel（几何与随机）/spin（动画引擎）
                parse（分隔符切分）/batch（批量新增规划）
-  storage/     localStorage 读写与脏数据规范化
+  storage/     localStorage 读写、脏数据规范化（sanitize）、迁移码序列化/解析（transfer）
   hooks/       useAppState（状态+落盘）/ useWheelSpin（动画调度）/ useIsMobile（断点）
   fx/          Web Audio 音效与震动
   components/  Wheel / GroupTabs / GroupSwitcher / ConfigPanel / ConfigDrawer / InlineEdit
