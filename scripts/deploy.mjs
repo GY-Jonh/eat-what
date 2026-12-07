@@ -1,20 +1,28 @@
 #!/usr/bin/env node
-// PocketBay 一键部署：构建 dist -> 创建配对会话 -> 等你在网页点确认 -> 上传 -> 轮询到 running。
+// PocketBay 一键部署：构建 dist -> 上传 -> 轮询到 running。
+//
+// 两条通道：
+// - 有 Open API token（~/.pocketbay/credentials.json 的 _api_token 或 POCKETBAY_API_TOKEN）时
+//   直接调 /api/projects/{id}/deploy，全程不需要打开浏览器；
+// - 没有 token（或显式 --pair）时回退配对会话：创建会话 -> 等你在网页点确认 -> 上传。
 //
 // 用法：
 //   npm run deploy                      # 先 npm run build，再上传 dist
 //   npm run deploy -- --skip-build      # 跳过构建，直接上传现有 dist
 //   npm run deploy -- --name eat-what   # 指定 PocketBay 上的项目名（默认取 package.json 的 name）
-//   npm run deploy -- --no-open         # 不自动打开浏览器，只打印配对链接
+//   npm run deploy -- --no-open         # 配对时只打印配对链接，不自动打开浏览器
+//   npm run deploy -- --pair            # 强制走配对流程，忽略 API token
+//   npm run deploy -- --project 4268    # 直接指定项目 id，省略按名字查找
 //
 // 设计约束（与平台协议一致）：
 // - 上传对象是 dist 的**完整**内容（相对路径即站点根路径），不是增量补丁目录；
-// - 每次部署都新建配对会话，device_token 一律不落盘，本机不保存任何凭证；
+// - 凭证只读不写：token 从 ~/.pocketbay/credentials.json 或环境变量取，脚本自身不落盘任何凭证；
 // - 只用 Node 标准库（node:crypto/node:zlib/内置 fetch），不新增依赖。
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +31,10 @@ import { deflateRawSync } from 'node:zlib';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST = path.join(ROOT, 'dist');
 const BASE_URL = (process.env.POCKETBAY_BASE_URL || 'https://pocketbay.com').replace(/\/+$/, '');
+/** 与官方 CLI/MCP 共用同一个凭证文件；_device 是配对凭证，_api_token 是本脚本用的 Open API token */
+const CREDENTIALS_FILE = process.env.POCKETBAY_CREDENTIALS
+	? path.resolve(process.env.POCKETBAY_CREDENTIALS)
+	: path.join(homedir(), '.pocketbay', 'credentials.json');
 
 const MANIFEST_VERSION = 2;
 const DIRECT_UPLOAD_LIMIT = 64 * 1024 * 1024; // 超过要走分片通道，本脚本不支持
@@ -35,13 +47,18 @@ const USAGE = `PocketBay 一键部署
 
 选项
   --skip-build            跳过 npm run build，直接打包现有 dist
-  --no-open               不自动打开配对页
+  --no-open               配对时只打印配对链接，不自动打开浏览器
+  --pair                  强制走浏览器配对，忽略 API token
   --name <项目名>           PocketBay 项目名，默认取 package.json 的 name
+  --project <项目 id>       PocketBay 项目 id，省略时按项目名自动查找
   --pair-timeout <秒>      等待网页确认的最长时间，默认 600
   --deploy-timeout <秒>    等待构建上线的最长时间，默认 900
   --help                  显示本帮助
 
 环境变量
+  POCKETBAY_API_TOKEN     Open API token（优先级高于凭证文件）
+  POCKETBAY_PROJECT_ID    等价于 --project
+  POCKETBAY_CREDENTIALS   凭证文件路径，默认 ~/.pocketbay/credentials.json
   POCKETBAY_PROJECT_NAME  等价于 --name
   POCKETBAY_BASE_URL      平台地址，默认 https://pocketbay.com
 `;
@@ -52,7 +69,9 @@ function parseArgs(argv) {
 	const args = {
 		skipBuild: false,
 		open: true,
+		pair: false,
 		name: process.env.POCKETBAY_PROJECT_NAME || '',
+		projectId: process.env.POCKETBAY_PROJECT_ID || '',
 		pairTimeout: 600,
 		deployTimeout: 900,
 		help: false,
@@ -61,8 +80,10 @@ function parseArgs(argv) {
 		const arg = argv[i];
 		if (arg === '--skip-build') args.skipBuild = true;
 		else if (arg === '--no-open') args.open = false;
+		else if (arg === '--pair') args.pair = true;
 		else if (arg === '--help' || arg === '-h') args.help = true;
 		else if (arg === '--name') args.name = requireValue(argv, (i += 1), '--name');
+		else if (arg === '--project') args.projectId = requireValue(argv, (i += 1), '--project');
 		else if (arg === '--pair-timeout') args.pairTimeout = toSeconds(requireValue(argv, (i += 1), '--pair-timeout'));
 		else if (arg === '--deploy-timeout') args.deployTimeout = toSeconds(requireValue(argv, (i += 1), '--deploy-timeout'));
 		else throw new Error(`未知参数：${arg}（--help 查看用法）`);
@@ -379,6 +400,108 @@ async function waitForAuthorization(secret, pairingUrl, deadline) {
 	throw new Error('等待配对授权超时，请重新运行 npm run deploy');
 }
 
+// ---------------------------------------------------------------- Open API 通道（免配对）
+
+/** 只读凭证：环境变量优先，其次 ~/.pocketbay/credentials.json 的 _api_token */
+async function readApiToken() {
+	if (process.env.POCKETBAY_API_TOKEN) return process.env.POCKETBAY_API_TOKEN.trim();
+	let raw;
+	try {
+		raw = await readFile(CREDENTIALS_FILE, 'utf8');
+	} catch {
+		return '';
+	}
+	let data;
+	try {
+		data = JSON.parse(raw);
+	} catch {
+		return '';
+	}
+	// 官方凭证文件按平台地址分桶；_api_token 是本脚本用的 Open API token（string 或 { token }）
+	const bucket = data?.[BASE_URL] ?? data?.['https://pocketbay.com'];
+	const entry = bucket?._api_token;
+	const token = typeof entry === 'string' ? entry : entry?.token;
+	return typeof token === 'string' ? token.trim() : '';
+}
+
+async function resolveProjectId(token, projectId, name) {
+	if (projectId) return String(projectId);
+	let data;
+	try {
+		data = await api('/api/projects', { secret: token });
+	} catch (error) {
+		if (error instanceof HttpError && (error.status === 401 || error.status === 403)) {
+			throw new Error('API token 无效或已过期，请到 PocketBay 控制台重新生成后更新凭证文件');
+		}
+		throw error;
+	}
+	const list = Array.isArray(data) ? data : (data?.projects ?? data?.items ?? []);
+	const wanted = name.toLowerCase();
+	const match = list.find((project) =>
+		[project?.name, project?.slug, project?.project_name].some(
+			(value) => typeof value === 'string' && value.toLowerCase() === wanted,
+		),
+	);
+	if (!match) throw new Error(`账号下没有找到项目「${name}」，可用 --project <id> 指定`);
+	const id = match.id ?? match.project_id;
+	if (id == null) throw new Error('项目列表里没有 id 字段，可用 --project <id> 指定');
+	return String(id);
+}
+
+function checkArchiveSize(archive) {
+	if (archive.length > DIRECT_UPLOAD_LIMIT) {
+		throw new Error(
+			`打包结果 ${(archive.length / 1024 / 1024).toFixed(1)} MB 超过单次直传上限，本脚本未实现分片上传，请清理 dist 中的大文件后重试`,
+		);
+	}
+}
+
+async function waitForApiDeployment(token, projectId, deadline) {
+	let lastSignature = '';
+	let idlePolls = 0;
+	while (Date.now() < deadline) {
+		let data = null;
+		try {
+			data = await api(`/api/projects/${projectId}/deploy/status`, { secret: token });
+		} catch (error) {
+			// 没有进行中的部署时，接口可能直接 404/204
+			if (!(error instanceof HttpError) || (error.status !== 404 && error.status !== 204)) throw error;
+		}
+
+		if (!data || Object.keys(data).length === 0) {
+			// 已经没有部署在跑：用应用详情兜底确认是否已经上线
+			idlePolls += 1;
+			const detail = await api(`/api/projects/${projectId}`, { secret: token }).catch(() => null);
+			const status = detail?.project_status ?? detail?.status;
+			if (status === 'running') return { ok: true, data: detail ?? {} };
+			if (idlePolls >= 3) return { ok: false, data: detail ?? {} };
+			await sleep(4000);
+			continue;
+		}
+
+		idlePolls = 0;
+		const deployment = data.deployment || {};
+		if (data.platform_retrying?.message) log(`平台重试中：${data.platform_retrying.message}`);
+
+		const signature = JSON.stringify([data.next_action, data.project_status, deployment.status, deployment.failure_stage]);
+		if (signature !== lastSignature) {
+			const stage = deployment.failure_stage ? ` / ${deployment.failure_stage}` : '';
+			log(`  部署状态：${data.project_status ?? deployment.status ?? 'unknown'}${stage}（${data.next_action ?? '-'}）`);
+			lastSignature = signature;
+		}
+
+		const failed = data.is_failed === true || data.next_action === 'fix_and_redeploy';
+		if (failed) return { ok: false, data };
+		if (data.next_action === 'done' && data.project_status === 'running') return { ok: true, data };
+		if (data.next_action === 'wait_for_config_upload' || data.next_action === 'wait_for_database') {
+			return { ok: false, data };
+		}
+
+		await sleep(4000);
+	}
+	throw new Error('等待部署结果超时；可到控制台查看本次构建日志');
+}
+
 // ---------------------------------------------------------------- 清单规划与上传
 
 async function fetchBaseline(secret) {
@@ -507,54 +630,79 @@ async function main() {
 	const manifest = buildManifest(entries);
 	log(`      ${manifest.file_count} 个文件，${(manifest.total_bytes / 1024).toFixed(1)} KB`);
 
-	log('[3/5] 创建配对会话');
-	const session = await createSession(name);
-	const secret = session.device_secret;
-	const pairingUrl = session.pairing_url;
-	log('');
-	log(`配对链接（请在浏览器确认项目与部署方式）：`);
-	log(pairingUrl);
-	log('');
-	if (args.open) openBrowser(pairingUrl);
-	log('等待你在网页点击确认，完成后脚本会自动继续…');
+	const token = args.pair ? '' : await readApiToken();
 
-	await waitForAuthorization(secret, pairingUrl, Date.now() + args.pairTimeout * 1000);
-	log('      已授权');
+	log('[3/5] 选择上传通道');
+	let projectId = '';
+	let secret = '';
+	if (token) {
+		log(`      使用 API token 直传，不需要浏览器确认`);
+		projectId = await resolveProjectId(token, args.projectId, name);
+		log(`      项目 id：${projectId}`);
+	} else {
+		log(`      未找到 API token（${CREDENTIALS_FILE}），回退浏览器配对`);
+		const session = await createSession(name);
+		secret = session.device_secret;
+		const pairingUrl = session.pairing_url;
+		log('');
+		log(`配对链接（请在浏览器确认项目与部署方式）：`);
+		log(pairingUrl);
+		log('');
+		if (args.open) openBrowser(pairingUrl);
+		log('等待你在网页点击确认，完成后脚本会自动继续…');
+
+		await waitForAuthorization(secret, pairingUrl, Date.now() + args.pairTimeout * 1000);
+		log('      已授权');
+	}
 
 	log('[4/5] 打包并上传');
-	const baseline = await fetchBaseline(secret);
-	const plan = planUpload(entries, manifest, baseline);
-	const uploadEntries =
-		plan.mode === 'delta' ? entries.filter((entry) => plan.changedPaths.includes(entry.name)) : entries;
-	const archive = zipArchive(uploadEntries);
-	if (archive.length > DIRECT_UPLOAD_LIMIT) {
-		throw new Error(
-			`打包结果 ${(archive.length / 1024 / 1024).toFixed(1)} MB 超过单次直传上限，本脚本未实现分片上传，请清理 dist 中的大文件后重试`,
-		);
-	}
+	const deadline = Date.now() + args.deployTimeout * 1000;
+	let result;
 
-	const formData = new FormData();
-	formData.append('file', new Blob([archive], { type: 'application/zip' }), `${name}-dist.zip`);
-	formData.append('mode', plan.mode);
-	if (plan.baseRevision) formData.append('base_revision', plan.baseRevision);
-	formData.append(
-		'manifest_json',
-		new Blob([JSON.stringify(manifest)], { type: 'application/json' }),
-		'manifest_json.json',
-	);
-	if (plan.mode === 'delta') {
-		if (plan.baseDeploymentId != null) formData.append('base_deployment_id', String(plan.baseDeploymentId));
-		formData.append('deleted_paths_json', JSON.stringify(plan.deletedPaths));
-		log(
-			`      增量更新：新增 ${plan.diff.added.length} / 修改 ${plan.diff.changed.length} / 删除 ${plan.diff.removed.length}`,
-		);
-	} else {
+	if (token) {
+		// Open API 通道：整包上传，平台包揽构建与上线
+		const archive = zipArchive(entries);
+		checkArchiveSize(archive);
+
+		const formData = new FormData();
+		formData.append('file', new Blob([archive], { type: 'application/zip' }), `${name}-dist.zip`);
+		await api(`/api/projects/${projectId}/deploy`, { method: 'POST', secret: token, formData });
 		log(`      完整上传 ${(archive.length / 1024).toFixed(1)} KB`);
-	}
-	await api('/api/deploy/sessions/upload', { method: 'POST', secret, formData });
 
-	log('[5/5] 等待构建上线');
-	const result = await waitForDeployment(secret, Date.now() + args.deployTimeout * 1000);
+		log('[5/5] 等待构建上线');
+		result = await waitForApiDeployment(token, projectId, deadline);
+	} else {
+		const baseline = await fetchBaseline(secret);
+		const plan = planUpload(entries, manifest, baseline);
+		const uploadEntries =
+			plan.mode === 'delta' ? entries.filter((entry) => plan.changedPaths.includes(entry.name)) : entries;
+		const archive = zipArchive(uploadEntries);
+		checkArchiveSize(archive);
+
+		const formData = new FormData();
+		formData.append('file', new Blob([archive], { type: 'application/zip' }), `${name}-dist.zip`);
+		formData.append('mode', plan.mode);
+		if (plan.baseRevision) formData.append('base_revision', plan.baseRevision);
+		formData.append(
+			'manifest_json',
+			new Blob([JSON.stringify(manifest)], { type: 'application/json' }),
+			'manifest_json.json',
+		);
+		if (plan.mode === 'delta') {
+			if (plan.baseDeploymentId != null) formData.append('base_deployment_id', String(plan.baseDeploymentId));
+			formData.append('deleted_paths_json', JSON.stringify(plan.deletedPaths));
+			log(
+				`      增量更新：新增 ${plan.diff.added.length} / 修改 ${plan.diff.changed.length} / 删除 ${plan.diff.removed.length}`,
+			);
+		} else {
+			log(`      完整上传 ${(archive.length / 1024).toFixed(1)} KB`);
+		}
+		await api('/api/deploy/sessions/upload', { method: 'POST', secret, formData });
+
+		log('[5/5] 等待构建上线');
+		result = await waitForDeployment(secret, deadline);
+	}
+
 	if (!result.ok) {
 		reportFailure(result.data);
 		process.exitCode = 1;
@@ -563,7 +711,10 @@ async function main() {
 
 	const successMessage = result.data.success_message;
 	log('');
-	log((typeof successMessage === 'object' ? successMessage?.['zh-CN'] ?? successMessage?.en : successMessage) || `部署成功：${result.data.url}`);
+	log(
+		(typeof successMessage === 'object' ? successMessage?.['zh-CN'] ?? successMessage?.en : successMessage) ||
+			`部署成功：${result.data.url ?? result.data.primary_url ?? result.data.app_url ?? `项目 ${projectId || name}`}`,
+	);
 }
 
 // 纯函数单独导出，便于本地校验打包与清单逻辑（不影响 CLI 使用）

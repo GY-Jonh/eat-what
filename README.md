@@ -52,19 +52,38 @@ npm run preview      # 本地预览构建产物
 ### PocketBay 一键发布
 
 ```bash
-npm run deploy                  # 构建 dist 并上传（首次会打印配对链接，在浏览器点确认即可）
+npm run deploy                  # 构建 dist 并上传
 npm run deploy -- --skip-build  # 跳过构建，直接发布现有 dist
-npm run deploy -- --name eat-what --no-open   # 指定项目名 / 不自动打开浏览器
+npm run deploy -- --name eat-what --no-open   # 指定项目名 / 配对时只打链接
+npm run deploy -- --pair        # 强制走浏览器配对（忽略 API token）
 ```
 
-脚本 [scripts/deploy.mjs](scripts/deploy.mjs) 只用 Node 标准库（Node ≥20），流程与平台协议一致：
-`npm run build` → 收集 `dist/` 全部文件并算 sha256 清单 → 创建配对会话 → 打印配对链接 → 等你确认 → 上传 →
-轮询到 `running`，最后原样输出官方上线信息（线上地址固定为 `https://<项目名>.pocketbay.app`）。
+脚本 [scripts/deploy.mjs](scripts/deploy.mjs) 只用 Node 标准库（Node ≥20），支持两条通道：
 
-- 上传的是 `dist/` 产物本身（相对路径就是站点根路径），不含源码、`node_modules`、`.DS_Store`；平台按静态站点直接托管，不会再跑一次构建
-- **每次部署都要在浏览器点一次确认**：脚本不保存任何凭证（不写 `~/.pocketbay/credentials.json`），配对码 10 分钟内有效，超时重跑即可
-- 小包直接完整上传；包体较大且改动较少时自动改走文件级增量，并把删掉的文件一并以 `deleted_paths` 上报，避免旧产物残留
-- 失败时脚本会打印失败阶段、`error_category`、`repair_hint` 和日志尾部，按提示改完重跑即可；单个压缩包超过 64 MB 会直接报错（脚本未实现分片上传）
+- **API token 直传（免浏览器）**：读 `~/.pocketbay/credentials.json` 里的 `_api_token`（或用环境变量
+  `POCKETBAY_API_TOKEN`），直接调 `POST /api/projects/{id}/deploy` 上传 zip，再轮询 `/deploy/status` 直到 `running`
+- **回退配对**：读不到 token 时创建配对会话，打印链接等你确认后上传（与旧流程一致）
+
+首次配置只需一次（在 PocketBay 控制台头像菜单 → API tokens 生成 token，只显示一次）：
+
+```bash
+mkdir -p ~/.pocketbay && chmod 700 ~/.pocketbay
+cat > ~/.pocketbay/credentials.json <<'JSON'
+{
+  "https://pocketbay.com": {
+    "_api_token": { "token": "pb_你的token", "label": "eat-what deploy" }
+  }
+}
+JSON
+chmod 600 ~/.pocketbay/credentials.json
+```
+
+之后 `npm run deploy` 全程无需打开浏览器。凭证文件与官方 CLI/MCP 共用同一个路径，
+`_device`（配对凭证）与同级缓存键都会保留，脚本只读不写。
+
+- 上传的是 `dist/` 产物本身（相对路径就是站点根路径），不含源码、`node_modules`、`.DS_Store`
+- 配对通道下小包直接完整上传；包体较大且改动较少时自动改走文件级增量，并把删掉的文件一并以 `deleted_paths` 上报
+- 失败时脚本会打印失败阶段、`error_category`、`repair_hint` 和日志尾部；单个压缩包超过 64 MB 会直接报错（脚本未实现分片上传）
 
 **微信里打开必须是有 HTTPS 的公网地址**：微信不能打开 `file://`，也访问不了局域网 IP。
 同一个域名下 localStorage 才会复用，所以部署地址尽量固定。
